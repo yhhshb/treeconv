@@ -20,6 +20,9 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
+if sys.version_info < (3, 10):
+    sys.exit(f"treeconv needs Python 3.10 or newer (this is {sys.version.split()[0]}).")
+
 from core import (CODECS, CONTAINERS, PRIORITIES, RESOLUTIONS, __version__, Callbacks, Converter, Job, Plan, Settings,
                   scan, summary_text, tool_problems, validate)
 
