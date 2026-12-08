@@ -64,6 +64,8 @@ To type `treeconv` in a terminal:
 
 ## Run from source
 
+Needs Python 3.10 or newer.
+
     pip install -r requirements.txt  # textual, for the terminal UI
     python treeconv.py               # same rules as above (python gui.py always opens the GUI)
 
