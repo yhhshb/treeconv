@@ -71,6 +71,8 @@ Needs Python 3.10 or newer.
 
 The GUI uses Tkinter from the standard library (on Debian/Ubuntu: `sudo apt install python3-tk`).
 
+Tests (some need ffmpeg): `python -m unittest discover -s tests`
+
 ## Building the packages
 
     pip install -r packaging/requirements.txt
@@ -94,21 +96,36 @@ press *Publish*. Windows installers need [Inno Setup](https://jrsoftware.org/isi
   default/forced flags), chapters, metadata and MKV attachments (ASS fonts) are kept.
   Audio is copied, not re-encoded.
 - Other files (external `.srt`/`.ass`, `.nfo`, images…) are copied unchanged. Since video
-  basenames are kept, external subtitles still match their video.
+  basenames are kept (except after a name clash, see below), external subtitles still match their video.
 - Container defaults to "same as source". If a stream can't live in that container
   (e.g. WebM can't hold H.264, MP4 can't hold PGS/ASS subtitles or fonts), the file is written
   as `.mkv` instead so nothing is lost; this is logged.
 - Videos already in the target codec are copied (or only remuxed if you forced a container).
 - Encodes go to a hidden temp file and are renamed when complete, so an interrupted run never
   leaves half files; re-running with "Skip existing" resumes where it stopped.
+- "Skip existing" only skips what is up to date: a file is redone if its source or the settings that
+  affect it (format, CRF, preset, resolution, bit depth) changed. treeconv keeps track of this in
+  `.treeconv-state.jsonl` in the output folder; without that file it compares dates, format and length.
+- **Every result is checked** against the length of its source. If part is missing (damaged source,
+  a disk that dropped out), the file is reported as INCOMPLETE, the exit code is 1, and the next run
+  tries again. A complete output from an earlier run is never replaced by an incomplete one.
+- If two sources would get the same output name, the one that already has that name keeps it and the
+  others get their original encoding added: `E01.avi` next to `E01.mkv` becomes `E01_mpeg4.mkv`, and
+  `song.flac` next to `song.mp3` becomes `song_flac.mp3`.
+- Links to files and folders are followed, so the output holds their content. Broken links, links that
+  lead back to a parent folder and links to the output folder are reported and left out. Folders that
+  cannot be read are reported and count as failures.
 - **Resolution** (`--resolution`, "Picture" row): cap videos at 2160p, 1440p, 1080p, 720p or 480p.
   The limit applies to the short side, so a vertical phone video (2160×3840) becomes 1080×1920 at
   1080p. Larger videos are downscaled with the aspect ratio kept; smaller ones are never upscaled.
   A video already in the target codec but too large is re-encoded instead of copied.
   This is separate from the encoder **preset** (ultrafast … veryslow), which only trades encoding
   time for file size at the same quality and resolution, and from **CRF**, which sets the quality.
-- "8-bit 4:2:0 output" (on by default) makes 10-bit x265 sources play on devices that only
-  support standard H.264. HDR sources are not tone-mapped (colours will look washed out).
+- **Bit depth and HDR** ("Picture" row): by default x264 output is 8-bit 4:2:0, which every H.264
+  device plays, and HDR is converted to SDR (this needs an ffmpeg with the `zscale` filter; without
+  it treeconv warns that colours will look washed out). x265 and AV1 keep 10-bit sources in 10-bit,
+  with their HDR. `--8bit` forces 8-bit SDR for those too; `--keep-bit-depth` ("Same as source")
+  leaves the pixel format alone.
 - Data streams (e.g. MP4 timecode tracks) are dropped.
 
 ### Audio targets
@@ -128,9 +145,7 @@ press *Publish*. Windows installers need [Inno Setup](https://jrsoftware.org/isi
 - Sample rate and channels are adapted only when the format requires it (e.g. 96 kHz → 48 kHz
   and 5.1 → stereo for MP3; Opus is always 48 kHz).
 - Files already in the target format are copied (turn off "Copy if already in target format" to
-  re-encode them). CRF, container and 8-bit only apply to video, so they are greyed out.
-- If two sources would produce the same file (`song.flac` and `song.wav` → `song.mp3`), the first
-  one wins and the other is reported and skipped.
+  re-encode them). CRF, container and bit depth only apply to video, so they are greyed out.
 - ffmpeg uses all CPU cores on one file at a time, but runs at **low priority** by default
   (`--priority low`), so other programs get the CPU first and encoding only uses spare capacity.
   `--priority idle` runs it only when the CPU would otherwise be idle (Linux: `SCHED_IDLE` and idle

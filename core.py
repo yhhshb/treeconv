@@ -15,10 +15,11 @@ import subprocess
 import sys
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 
 def _extend_path() -> None:
@@ -125,6 +126,14 @@ RESOLUTIONS = {
 }
 
 
+# Bit depth / HDR handling of re-encoded video.
+DEPTHS = {
+    "auto": "Auto bit depth",     # x264: 8-bit; x265 and AV1: 10-bit sources stay 10-bit
+    "8bit": "Always 8-bit",
+    "source": "Same as source",   # pixel format left alone (also keeps 4:2:2 / 4:4:4)
+}
+
+
 def max_lines(resolution: str) -> int:
     """'1080p' -> 1080, 'original' -> 0 (no limit)."""
     return 0 if resolution == "original" else int(resolution.rstrip("p"))
@@ -213,7 +222,7 @@ class Settings:
     container: str = "same"          # video only: "same", ".mkv" or ".mp4"
     copy_if_same_codec: bool = True  # copy files already in the target codec/format
     skip_existing: bool = True       # resume: skip outputs that already exist
-    eight_bit: bool = True           # force yuv420p (best device compatibility)
+    depth: str = "auto"              # video only: key of DEPTHS
     resolution: str = "original"     # video only: key of RESOLUTIONS
     priority: str = "low"            # "normal", "low" or "idle" (see PRIORITIES)
 
@@ -222,6 +231,21 @@ _FFMPEG_HINT = {
     "win32": "winget install ffmpeg, or put ffmpeg.exe and ffprobe.exe next to treeconv",
     "darwin": "brew install ffmpeg",
 }.get(sys.platform, "e.g. sudo apt install ffmpeg")
+
+
+# ffmpeg and ffprobe write UTF-8 on every system. Without this, Windows would decode
+# their output with the local code page and fail on e.g. Japanese titles.
+_TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
+
+
+def _no_window() -> dict:
+    """Popen kwargs that keep a console window from flashing up on Windows."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
+
+def _query(cmd: List[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                          **_TEXT, **_no_window())
 
 
 def tool_problems(codec_key: str) -> List[str]:
@@ -234,8 +258,7 @@ def tool_problems(codec_key: str) -> List[str]:
         return problems
     enc = CODECS[codec_key].encoder
     try:
-        out = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
-                             capture_output=True, text=True, timeout=30).stdout
+        out = _query(["ffmpeg", "-hide_banner", "-encoders"], timeout=30).stdout
         if f" {enc} " not in out:
             problems.append(f"Your ffmpeg build has no '{enc}' encoder.")
     except Exception as exc:  # pragma: no cover
@@ -308,6 +331,9 @@ class Plan:
     jobs: List[Job] = field(default_factory=list)
     dirs: List[Path] = field(default_factory=list)
     target_kind: str = "video"   # which kind of file gets converted
+    # (level, message) for everything the scan could not include. "error": content is
+    # missing from the output; "warn": nothing to copy (broken link, link loop).
+    issues: List[Tuple[str, str]] = field(default_factory=list)
 
     @property
     def to_convert(self) -> List[Job]:
@@ -323,8 +349,9 @@ class Plan:
 
     def describe(self) -> str:
         conv = self.to_convert
-        return (f"{len(conv)} {self.target_kind} file(s) to convert ({human_size(sum(j.size for j in conv))}), "
+        text = (f"{len(conv)} {self.target_kind} file(s) to convert ({human_size(sum(j.size for j in conv))}), "
                 f"{len(self.to_copy)} other file(s) to copy, {len(self.dirs)} folder(s)")
+        return text + (f", {len(self.issues)} item(s) left out" if self.issues else "")
 
 
 def is_temp_name(name: str) -> bool:
@@ -336,33 +363,59 @@ def file_kind(path: Path) -> str:
     return "video" if ext in VIDEO_EXTS else "audio" if ext in AUDIO_EXTS else "other"
 
 
+def _scan_dir(plan: Plan, folder: Path, dest: Path, out: Path, chain: Tuple[Path, ...]) -> None:
+    """Add `folder` to the plan. `chain` holds the real paths of the folders above and
+    including it, to stop at links that lead back to one of them."""
+    plan.dirs.append(dest)
+    try:
+        with os.scandir(folder) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError as exc:
+        plan.issues.append(("error", f"cannot read folder {folder}: {exc.strerror or exc}"))
+        return
+    subdirs: List[Tuple[Path, str, Path]] = []
+    for e in entries:
+        src = folder / e.name
+        try:
+            link = e.is_symlink()
+            if link and not src.exists():
+                plan.issues.append(("warn", f"broken link, nothing to copy: {src} -> {os.readlink(src)}"))
+                continue
+            if e.is_dir():
+                # Windows junctions are not reported as links, so resolve everything there
+                real = Path(os.path.realpath(src)) if link or sys.platform == "win32" else chain[-1] / e.name
+                if any(real == c or _within(c, real) for c in chain):
+                    plan.issues.append(("warn", f"link loop, not followed: {src} -> {real}"))
+                elif real == out or _within(real, out) or _within(out, real):
+                    plan.issues.append(("warn", f"link to the output folder, not followed: {src} -> {real}"))
+                else:
+                    subdirs.append((src, e.name, real))
+            elif not is_temp_name(e.name) and e.name != STATE_NAME:
+                plan.jobs.append(Job(file_kind(src), src, dest / e.name, src.stat().st_size))
+        except OSError as exc:
+            plan.issues.append(("error", f"cannot read {src}: {exc.strerror or exc}"))
+    for src, name, real in subdirs:
+        _scan_dir(plan, src, dest / name, out, chain + (real,))
+
+
 def scan(inputs: Sequence[Path], output: Path, codec: str = "x264") -> Plan:
+    """List what to do. Links to files and folders are followed: the output gets their content."""
     plan = Plan(target_kind=CODECS[codec].kind)
     out = Path(output).expanduser().resolve()
     for raw in inputs:
         inp = Path(raw).expanduser().resolve()
-        dest_root = out / inp.name
-        plan.dirs.append(dest_root)
-        for root, dirnames, filenames in os.walk(inp):
-            dirnames.sort()
-            rel = Path(root).relative_to(inp)
-            for d in dirnames:
-                plan.dirs.append(dest_root / rel / d)
-            for name in sorted(filenames):
-                if is_temp_name(name):
-                    continue
-                src = Path(root) / name
-                try:
-                    size = src.stat().st_size
-                except OSError:
-                    continue
-                plan.jobs.append(Job(file_kind(src), src, dest_root / rel / name, size))
+        _scan_dir(plan, inp, out / inp.name, out, (inp,))
     return plan
 
 
 def summary_text(s: Dict[str, int]) -> str:
     return (f"{s['converted']} converted, {s['already']} already in target format, "
-            f"{s['copied']} other files copied, {s['skipped']} skipped, {s['failed']} failed")
+            f"{s['copied']} other files copied, {s['skipped']} skipped, {s['failed']} failed"
+            + (f", {s['incomplete']} INCOMPLETE (shorter than the source, see the log)" if s["incomplete"] else ""))
+
+
+def has_problems(s: Dict[str, int]) -> bool:
+    return bool(s["failed"] or s["incomplete"])
 
 
 def human_size(n: float) -> str:
@@ -378,10 +431,8 @@ def human_size(n: float) -> str:
 # --------------------------------------------------------------------------- #
 
 def probe(path: Path) -> dict:
-    res = subprocess.run(
-        ["ffprobe", "-v", "error", "-print_format", "json",
-         "-show_streams", "-show_format", str(path)],
-        capture_output=True, text=True)
+    res = _query(["ffprobe", "-v", "error", "-print_format", "json",
+                  "-show_streams", "-show_format", str(path)])
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "ffprobe failed")
     return json.loads(res.stdout or "{}")
@@ -395,6 +446,181 @@ def _is_cover(stream: dict) -> bool:
 def main_video_streams(info: dict) -> List[dict]:
     return [s for s in info.get("streams", [])
             if s.get("codec_type") == "video" and not _is_cover(s)]
+
+
+_HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}     # PQ (HDR10, Dolby Vision base layer) and HLG
+
+
+def is_hdr(stream: dict) -> bool:
+    return stream.get("color_transfer") in _HDR_TRANSFERS
+
+
+def is_deep(stream: dict) -> bool:
+    """More than 8 bits per component (such pixel formats end in the byte order)."""
+    pix = stream.get("pix_fmt") or ""
+    return pix.endswith(("le", "be")) and not pix.startswith(("rgb5", "bgr5", "rgb4", "bgr4"))
+
+
+@lru_cache(maxsize=1)
+def can_tonemap() -> bool:
+    """HDR -> SDR needs ffmpeg's zscale filter (libzimg), which some builds lack."""
+    out = _query(["ffmpeg", "-hide_banner", "-filters"], timeout=30).stdout
+    return " zscale " in out and " tonemap " in out
+
+
+@dataclass(frozen=True)
+class Picture:
+    """How one video stream is re-encoded."""
+    pix_fmt: str      # "" = leave it to ffmpeg (same as source where the encoder can)
+    limit: int        # short side limit if the stream has to shrink, else 0
+    tonemap: bool     # HDR -> SDR
+
+
+def plan_picture(stream: dict, s: Settings) -> Picture:
+    limit = max_lines(s.resolution) if needs_downscale(stream, s.resolution) else 0
+    if s.depth == "source":
+        return Picture("", limit, False)
+    if s.depth == "8bit" or s.codec == "x264":     # 10-bit H.264 plays almost nowhere
+        return Picture("yuv420p", limit, is_hdr(stream) and can_tonemap())
+    return Picture("yuv420p10le" if is_deep(stream) else "yuv420p", limit, False)
+
+
+def _tonemap_filter(stream: dict) -> str:
+    # spell out whatever the source leaves untagged, or zscale refuses to convert
+    given = ":".join(f"{opt}={default}" for opt, tag, default in (
+        ("color_primaries", "color_primaries", "bt2020"), ("colorspace", "color_space", "bt2020nc"),
+        ("range", "color_range", "tv")) if stream.get(tag) in (None, "", "unknown", "reserved"))
+    return ((f"setparams={given}," if given else "") +
+            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,"
+            "tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv")
+
+
+# --------------------------------------------------------------------------- #
+# Checking the result
+# --------------------------------------------------------------------------- #
+
+# Containers without a stored duration: ffprobe's value is an estimate, or is thrown off
+# by timestamp jumps. A mismatch is only worth a warning there.
+_ROUGH_DURATION = {"mpegts", "mpeg", "mpegvideo", "aac", "mp3", "ac3", "eac3", "dts", "amr", "h264", "hevc"}
+
+
+def _seconds(value) -> float:
+    """'12.5' or '00:00:12.500000000' -> 12.5; anything else -> 0."""
+    try:
+        total = 0.0
+        for part in str(value).split(":"):
+            total = total * 60 + float(part)
+        return max(total, 0.0) if total < 1e9 else 0.0
+    except ValueError:
+        return 0.0
+
+
+def _format_duration(info: dict) -> float:
+    fmt = info.get("format", {})
+    d = _seconds(fmt.get("duration"))
+    if "matroska" in fmt.get("format_name", ""):   # measured from 0, not from the first frame
+        d -= _seconds(fmt.get("start_time"))
+    return max(d, 0.0)
+
+
+def _stream_duration(info: dict, stream: dict) -> float:
+    d = _seconds(stream.get("duration"))
+    if not d:   # Matroska keeps it in a tag, measured from 0
+        d = _seconds(stream.get("tags", {}).get("DURATION"))
+        if d > _seconds(info.get("format", {}).get("duration")) + 1:
+            return 0.0      # stale tag
+        d -= _seconds(stream.get("start_time"))
+    return max(d, 0.0)
+
+
+def find_shortfall(src: dict, out: dict, indexes: Sequence[int]) -> Optional[Tuple[float, float]]:
+    """(source seconds, output seconds) if the output is clearly shorter than the source.
+
+    `indexes` are the source streams in the order they were written to the output.
+    ffmpeg exits normally when a source is cut off or a disk stops answering, so this is
+    the only sign that part of a file is missing."""
+    by_index = {x["index"]: x for x in src.get("streams", [])}
+    pairs = []
+    for idx, o in zip(indexes, out.get("streams", [])):
+        i = by_index[idx]
+        if i.get("codec_type") in ("video", "audio") and not _is_cover(i):
+            pairs.append((_stream_duration(src, i), _stream_duration(out, o)))
+    pairs = [p for p in pairs if p[0] and p[1]] or [(_format_duration(src), _format_duration(out))]
+    for want, got in pairs:
+        if want and want - got > min(2.0, 0.5 + 0.1 * want) + 0.002 * want:
+            return want, got
+    return None
+
+
+def clock(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+# --------------------------------------------------------------------------- #
+# Record of earlier runs
+# --------------------------------------------------------------------------- #
+
+STATE_NAME = ".treeconv-state.jsonl"
+
+
+class History:
+    """What each converted file was made from, and how. Kept in the output folder.
+
+    One JSON object per line, appended as files finish (the last line for an output counts),
+    so a crash loses at most the file being written. Paths are relative: the output folder
+    and the sources can move."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.path = root / STATE_NAME
+        self.entries: Dict[str, dict] = {}
+        try:
+            text = self.path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        lines = text.splitlines()
+        for line in lines:
+            try:
+                rec = json.loads(line)
+                out = rec.pop("out")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if rec:
+                self.entries[out] = rec
+            else:
+                self.entries.pop(out, None)
+        if (text and not text.endswith("\n")) or len(lines) > 2 * len(self.entries) + 100:
+            self._rewrite()
+
+    def _rewrite(self) -> None:
+        tmp = self.path.with_name(self.path.name + ".new")
+        try:
+            tmp.write_text("".join(json.dumps({"out": k, **v}) + "\n" for k, v in self.entries.items()),
+                           encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    def rel(self, path: Path) -> str:
+        return path.relative_to(self.root).as_posix()
+
+    def get(self, dst: Path) -> Optional[dict]:
+        return self.entries.get(self.rel(dst))
+
+    def put(self, dst: Path, rec: dict) -> None:
+        """Store `rec` for an output; an empty one removes the entry."""
+        key = self.rel(dst)
+        if rec:
+            self.entries[key] = rec
+        elif self.entries.pop(key, None) is None:
+            return
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"out": key, **rec}) + "\n")
+
+
+def _same_time(a: float, b: float) -> bool:
+    return abs(a - b) <= 2      # FAT/exFAT store times in 2 s steps
 
 
 @dataclass
@@ -483,11 +709,11 @@ PRIORITIES = {
 def priority_wrap(cmd: List[str], priority: str) -> Tuple[List[str], dict]:
     """Return (cmd, extra Popen kwargs) so the process runs at `priority`."""
     if priority not in ("low", "idle"):
-        return cmd, {}
+        return cmd, _no_window()
     if sys.platform == "win32":
         flag = (subprocess.IDLE_PRIORITY_CLASS if priority == "idle"
                 else subprocess.BELOW_NORMAL_PRIORITY_CLASS)
-        return cmd, {"creationflags": flag}
+        return cmd, {"creationflags": flag | subprocess.CREATE_NO_WINDOW}
     prefix: List[str] = []
     if sys.platform.startswith("linux"):
         if priority == "idle" and shutil.which("chrt"):
@@ -499,22 +725,30 @@ def priority_wrap(cmd: List[str], priority: str) -> Tuple[List[str], dict]:
     return prefix + cmd, {}
 
 
-def build_ffmpeg_cmd(src: Path, tmp: Path, sp: StreamPlan, s: Settings) -> List[str]:
+def build_ffmpeg_cmd(src: Path, tmp: Path, info: dict, sp: StreamPlan, s: Settings) -> List[str]:
     codec = CODECS[s.codec]
+    streams = {x["index"]: x for x in info.get("streams", [])}
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
            "-nostats", "-progress", "pipe:1", "-i", str(src)]
     for idx, _, _ in sp.maps:
         cmd += ["-map", f"0:{idx}"]
     cmd += ["-map_metadata", "0", "-map_chapters", "0"]
-    for o, (_, kind, action) in enumerate(sp.maps):
+    for o, (idx, kind, action) in enumerate(sp.maps):
         if kind == "video" and action == "encode":
             cmd += [f"-c:{o}", codec.encoder, f"-crf:{o}", str(s.crf), f"-preset:{o}", s.preset]
-            limit = max_lines(s.resolution)
-            if limit:   # shrink the short side to `limit` if larger; -2 keeps aspect, even size
-                cmd += [f"-filter:{o}", f"scale=w='if(gte(iw,ih),-2,min(iw,{limit}))'"
-                                        f":h='if(gte(iw,ih),min(ih,{limit}),-2)':flags=lanczos"]
-            if s.eight_bit:
-                cmd += [f"-pix_fmt:{o}", "yuv420p"]
+            pic = plan_picture(streams[idx], s)
+            filters = []
+            if pic.limit:   # shrink the short side to the limit; -2 keeps aspect, even size
+                filters.append(f"scale=w='if(gte(iw,ih),-2,min(iw,{pic.limit}))'"
+                               f":h='if(gte(iw,ih),min(ih,{pic.limit}),-2)':flags=lanczos")
+            if pic.tonemap:
+                filters.append(_tonemap_filter(streams[idx]))
+                cmd += [f"-color_primaries:{o}", "bt709", f"-color_trc:{o}", "bt709",
+                        f"-colorspace:{o}", "bt709", f"-color_range:{o}", "tv"]
+            if filters:
+                cmd += [f"-filter:{o}", ",".join(filters)]
+            if pic.pix_fmt:
+                cmd += [f"-pix_fmt:{o}", pic.pix_fmt]
             if s.codec == "x265":
                 cmd += [f"-x265-params:{o}", "log-level=error"]
                 if sp.ext in _MP4_FAMILY:
@@ -591,10 +825,20 @@ class Converter:
 
     # -- main loop ------------------------------------------------------------ #
     def run(self) -> Dict[str, int]:
-        summary = {"converted": 0, "already": 0, "copied": 0, "skipped": 0, "failed": 0}
-        self._written: Dict[Path, Path] = {}   # output -> source, to catch name collisions
+        summary = {"converted": 0, "already": 0, "copied": 0, "skipped": 0, "failed": 0, "incomplete": 0}
+        for level, msg in self.plan.issues:
+            self.cb.log(("NOT INCLUDED: " if level == "error" else "") + msg, level)
+            summary["failed"] += level == "error"
+        # Who owns each output name. A file that keeps its own name comes first, so a
+        # converted file (E01.avi -> E01.mkv) never takes the place of a real E01.mkv.
+        self._owner: Dict[str, Path] = {self._key(d): d for d in self.plan.dirs}
+        self._stems: Dict[str, List[Job]] = {}
+        for job in self.plan.jobs:
+            self._owner.setdefault(self._key(job.dst), job.src)
+            self._stems.setdefault(self._key(job.dst.with_suffix("")), []).append(job)
         for d in self.plan.dirs:
             d.mkdir(parents=True, exist_ok=True)
+        self.history = History(Path(self.s.output).expanduser().resolve())
         total_bytes = max(1, self.plan.total_bytes)
         done_bytes = 0
         jobs = self.plan.jobs
@@ -627,26 +871,128 @@ class Converter:
         self.cb.finished(summary, self.cancelled)
         return summary
 
-    def _claim(self, dst: Path, src: Path) -> bool:
-        """Reserve an output path; False if another source already wrote it this run
-        (e.g. song.flac and song.wav both becoming song.mp3)."""
-        other = self._written.get(dst)
-        if other is not None and other != src:
-            self.cb.log(f"{src.name}: not written, {dst.name} already comes from {other.name}", "warn")
+    @staticmethod
+    def _key(path: Path) -> str:
+        """Output names that differ only in case are the same file on Windows and macOS."""
+        return str(path).casefold() if sys.platform in ("win32", "darwin") else str(path)
+
+    def _claim(self, dst: Path, src: Path, encoding: str) -> Path:
+        """Reserve an output name. If another source has it (song.flac and song.wav both
+        becoming song.mp3), add the original encoding: song_pcm_s16le.mp3."""
+        name, n = dst, 1
+        while self._owner.setdefault(self._key(name), src) != src:
+            name = dst.with_name(f"{dst.stem}_{encoding}{'' if n == 1 else f'_{n}'}{dst.suffix}")
+            n += 1
+        if name != dst:
+            self.cb.log(f"{src.name}: written as {name.name}, because {dst.name} "
+                        f"belongs to {self._owner[self._key(dst)].name}", "warn")
+        return name
+
+    # -- resuming --------------------------------------------------------------- #
+    def _record(self, job: Job, settings: dict, incomplete: bool) -> dict:
+        st = job.src.stat()
+        rec = {"src": self.history.rel(job.dst), "size": st.st_size, "mtime": st.st_mtime, "settings": settings}
+        return {**rec, "incomplete": True} if incomplete else rec
+
+    def _remember(self, dst: Path, rec: dict) -> None:
+        try:
+            self.history.put(dst, rec)
+        except OSError as exc:
+            self.cb.log(f"cannot update {self.history.path}: {exc}", "warn")
+
+    def _up_to_date(self, job: Job, dst: Path, settings: dict, info: dict, indexes: Sequence[int]) -> bool:
+        """True if `dst` exists and was made from this source with these settings."""
+        if not self.s.skip_existing or not dst.exists():
             return False
-        self._written[dst] = src
-        return True
+        now, rec = self._record(job, settings, False), self.history.get(dst)
+        if rec is not None:
+            if rec.get("incomplete"):
+                why = "it was incomplete"
+            elif (rec.get("src"), rec.get("size")) != (now["src"], now["size"]) or \
+                    not _same_time(rec.get("mtime", 0), now["mtime"]):
+                why = "the source changed"
+            elif rec.get("settings") != settings:
+                why = "the settings changed"
+            else:
+                return True
+        else:
+            # Made by treeconv 0.2.1 or older, or not by treeconv. Outputs get the time of
+            # their source, which tells the two apart; the settings used are unknown.
+            made = dst.stat().st_mtime
+            if not _same_time(made, now["mtime"]):
+                others = self._stems[self._key(job.dst.with_suffix(""))]
+                if not any(j is not job and _same_time(made, j.src.stat().st_mtime) for j in others):
+                    self.cb.log(f"{dst.name} exists but was not made from the current {job.src.name}; kept. "
+                                "Turn off skipping of existing files (--overwrite) to replace it", "warn")
+                    return True
+                why = "it was made from another file of the same name"
+            else:
+                try:
+                    old = probe(dst)
+                except (RuntimeError, ValueError):
+                    old = {}
+                kind = CODECS[self.s.codec].kind
+                names = {x.get("codec_name") for x in old.get("streams", [])
+                         if x.get("codec_type") == kind and not _is_cover(x)}
+                if names != {CODECS[self.s.codec].codec_name}:
+                    why = "it is in another format"
+                elif find_shortfall(info, old, indexes) and not self._rough(info):
+                    why = "it is shorter than the source"
+                else:
+                    return True
+        self.cb.log(f"redoing {dst.name}: {why}")
+        return False
+
+    # -- encoding --------------------------------------------------------------- #
+    @staticmethod
+    def _rough(info: dict) -> bool:
+        return bool(_ROUGH_DURATION & set(info.get("format", {}).get("format_name", "").split(",")))
+
+    def _produce(self, job: Job, dst: Path, make_cmd: Callable[[Path], List[str]], info: dict,
+                 indexes: Sequence[int], settings: dict, on_progress: Callable[..., None]) -> bool:
+        """Run ffmpeg into a temp file, check it, move it into place. False if it is incomplete."""
+        duration = _seconds(info.get("format", {}).get("duration")) or \
+            max((_seconds(x.get("duration")) for x in info.get("streams", [])), default=0.0)
+        tmp = dst.with_name(f".{dst.stem}.treeconv-tmp{dst.suffix}")
+        try:
+            errors = self._run_ffmpeg(make_cmd(tmp), duration, on_progress)
+            if self.cancelled:
+                raise RuntimeError("cancelled")
+            if errors:
+                self.cb.log(f"{job.src.name}: ffmpeg reported problems, check the result:\n    "
+                            + "\n    ".join(errors[-5:]), "warn")
+            short = find_shortfall(info, probe(tmp), indexes)
+            if short:
+                msg = f"the source is {clock(short[0])} long but only {clock(short[1])} could be converted"
+                if self._rough(info):
+                    self.cb.log(f"{job.src.name}: {msg}. This format's duration is only an estimate, "
+                                "so the result may be fine", "warn")
+                    short = None
+                elif dst.exists() and not (self.history.get(dst) or {}).get("incomplete"):
+                    raise RuntimeError(f"{msg}; the existing {dst.name} was kept")
+                else:
+                    self.cb.log(f"INCOMPLETE {job.src}: {msg}. The source is probably damaged", "error")
+            os.replace(tmp, dst)
+            shutil.copystat(job.src, dst)
+            self._remember(dst, self._record(job, settings, bool(short)))
+            return not short
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
 
     # -- plain copy ----------------------------------------------------------- #
     def _do_copy(self, job: Job, status: str = "copied") -> str:
-        if not self._claim(job.dst, job.src):
-            return "skipped"
-        if self.s.skip_existing and job.dst.exists():
-            st_s, st_d = job.src.stat(), job.dst.stat()
+        dst = self._claim(job.dst, job.src, job.src.suffix[1:].lower() or "copy")
+        if self.s.skip_existing and dst.exists() and not self.history.get(dst):
+            st_s, st_d = job.src.stat(), dst.stat()
             if st_s.st_size == st_d.st_size and int(st_d.st_mtime) >= int(st_s.st_mtime):
                 return "skipped"
-        job.dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(job.src, job.dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(job.src, dst)
+        self._remember(dst, {})      # it may have been a converted file before
         self.cb.log(f"copied   {job.src.name}", "dim")
         return status
 
@@ -670,12 +1016,20 @@ class Converter:
         if not any(k == "video" for _, k, _ in sp.maps):
             raise RuntimeError(f"no container can hold {codec.codec_name} video for this file")
         dst = job.dst if sp.ext == job.src.suffix.lower() else job.dst.with_suffix(sp.ext)
-        if not self._claim(dst, job.src):
-            return "skipped"
-        if self.s.skip_existing and dst.exists():
-            self.cb.log(f"exists, skipped {dst.name}", "dim")
+        dst = self._claim(dst, job.src, vids[0].get("codec_name") or "video")
+        indexes = [i for i, _, _ in sp.maps]
+        pictures = [] if remux else [plan_picture(v, self.s) for v in vids]
+        settings = {"codec": "copy"} if remux else {
+            "codec": self.s.codec, "crf": self.s.crf, "preset": self.s.preset,
+            "video": [[p.pix_fmt, p.limit, p.tonemap] for p in pictures]}
+        if self._up_to_date(job, dst, settings, info, indexes):
+            self.cb.log(f"up to date, skipped {dst.name}", "dim")
             return "skipped"
 
+        if any(p.pix_fmt == "yuv420p" and is_hdr(v) and not p.tonemap for v, p in zip(vids, pictures)) \
+                and (self.s.codec == "x264" or self.s.depth == "8bit"):
+            self.cb.log(f"{job.src.name}: HDR, but this ffmpeg has no zscale filter to convert it to SDR; "
+                        "colours will look washed out", "warn")
         for n in sp.notes:
             self.cb.log(f"{job.src.name}: {n}", "warn")
         for d in sp.dropped:
@@ -685,25 +1039,13 @@ class Converter:
         n_aud = sum(1 for _, k, _ in sp.maps if k == "audio")
         verb = "remuxing" if remux else "encoding"
         size = f", {scale[0]['width']}x{scale[0]['height']} -> {self.s.resolution}" if scale else ""
+        if any(p.tonemap for p in pictures):
+            size += ", HDR -> SDR"
         self.cb.log(f"{verb} {job.src.name}  [{n_aud} audio, {n_subs} subtitle stream(s){size}]")
 
-        duration = float(info.get("format", {}).get("duration") or 0) or \
-            max((float(v.get("duration") or 0) for v in vids), default=0.0)
-        tmp = dst.with_name(f".{dst.stem}.treeconv-tmp{sp.ext}")
-        cmd = build_ffmpeg_cmd(job.src, tmp, sp, self.s)
-        try:
-            self._run_ffmpeg(cmd, duration, on_progress)
-            if self.cancelled:
-                raise RuntimeError("cancelled")
-            os.replace(tmp, dst)
-            shutil.copystat(job.src, dst)
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        return "already" if remux else "converted"
+        complete = self._produce(job, dst, lambda tmp: build_ffmpeg_cmd(job.src, tmp, info, sp, self.s),
+                                 info, indexes, settings, on_progress)
+        return "incomplete" if not complete else "already" if remux else "converted"
 
     # -- audio ---------------------------------------------------------------- #
     def _do_audio(self, job: Job, on_progress: Callable[..., None]) -> str:
@@ -722,33 +1064,21 @@ class Converter:
         if len(audio) > 1:
             self.cb.log(f"{job.src.name}: {len(audio)} audio streams, converting the first", "warn")
 
-        dst = job.dst.with_suffix(codec.ext)
-        if not self._claim(dst, job.src):
-            return "skipped"
-        if self.s.skip_existing and dst.exists():
-            self.cb.log(f"exists, skipped {dst.name}", "dim")
+        dst = self._claim(job.dst.with_suffix(codec.ext), job.src, audio[0].get("codec_name") or "audio")
+        settings, indexes = {"codec": self.s.codec, "preset": self.s.preset}, [audio[0]["index"]]
+        if self._up_to_date(job, dst, settings, info, indexes):
+            self.cb.log(f"up to date, skipped {dst.name}", "dim")
             return "skipped"
         self.cb.log(f"encoding {job.src.name} -> {dst.suffix}")
-        duration = float(info.get("format", {}).get("duration") or audio[0].get("duration") or 0)
-        tmp = dst.with_name(f".{dst.stem}.treeconv-tmp{dst.suffix}")
-        try:
-            self._run_ffmpeg(build_audio_cmd(job.src, tmp, info, self.s), duration, on_progress)
-            if self.cancelled:
-                raise RuntimeError("cancelled")
-            os.replace(tmp, dst)
-            shutil.copystat(job.src, dst)
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
-        return "converted"
+        complete = self._produce(job, dst, lambda tmp: build_audio_cmd(job.src, tmp, info, self.s),
+                                 info, indexes, settings, on_progress)
+        return "converted" if complete else "incomplete"
 
-    def _run_ffmpeg(self, cmd: List[str], duration: float, on_progress: Callable[..., None]) -> None:
+    def _run_ffmpeg(self, cmd: List[str], duration: float, on_progress: Callable[..., None]) -> List[str]:
+        """Returns what ffmpeg complained about, even though it finished."""
         cmd, extra = priority_wrap(cmd, self.s.priority)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, bufsize=1, **extra)
+                                bufsize=1, **_TEXT, **extra)
         self._proc = proc
         err_lines: List[str] = []
 
@@ -760,21 +1090,31 @@ class Converter:
 
         t = threading.Thread(target=drain, daemon=True)
         t.start()
-        speed = ""
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            key, _, val = line.strip().partition("=")
-            if key == "speed":
-                speed = val.strip()
-            elif key in ("out_time_us", "out_time_ms") and duration > 0:
-                try:
-                    secs = int(val) / 1_000_000
-                except ValueError:
-                    continue
-                on_progress(min(max(secs / duration, 0.0), 1.0), speed)
-        proc.wait()
-        t.join(timeout=2)
+        try:
+            speed = ""
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                key, _, val = line.strip().partition("=")
+                if key == "speed":
+                    speed = val.strip()
+                elif key in ("out_time_us", "out_time_ms") and duration > 0:
+                    try:
+                        secs = int(val) / 1_000_000
+                    except ValueError:
+                        continue
+                    on_progress(min(max(secs / duration, 0.0), 1.0), speed)
+            proc.wait()
+        except BaseException:       # Ctrl+C: stop ffmpeg before the temp file is removed
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            t.join(timeout=2)
+            proc.stdout.close()
+            if not t.is_alive():
+                proc.stderr.close()
         self._proc = None
         if proc.returncode != 0 and not self.cancelled:
             msg = "\n".join(err_lines[-8:]) or f"ffmpeg exited with code {proc.returncode}"
             raise RuntimeError(msg)
+        return err_lines

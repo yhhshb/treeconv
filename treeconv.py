@@ -23,8 +23,8 @@ from typing import Dict, List, Optional
 if sys.version_info < (3, 10):
     sys.exit(f"treeconv needs Python 3.10 or newer (this is {sys.version.split()[0]}).")
 
-from core import (CODECS, CONTAINERS, PRIORITIES, RESOLUTIONS, __version__, Callbacks, Converter, Job, Plan, Settings,
-                  scan, summary_text, tool_problems, validate)
+from core import (CODECS, CONTAINERS, DEPTHS, PRIORITIES, RESOLUTIONS, __version__, Callbacks, Converter, Job, Plan,
+                  Settings, has_problems, scan, summary_text, tool_problems, validate)
 
 
 # --------------------------------------------------------------------------- #
@@ -57,6 +57,9 @@ class _PrintCallbacks(Callbacks):
 
 
 def run_headless(settings: Settings) -> int:
+    for stream in (sys.stdout, sys.stderr):   # never crash on a file name the console cannot show
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     errors = validate(settings.inputs, settings.output) + tool_problems(settings.codec)
     if errors:
         for e in errors:
@@ -71,7 +74,7 @@ def run_headless(settings: Settings) -> int:
         conv.cancel()
         print("\nInterrupted.")
         return 130
-    return 1 if summary["failed"] else 0
+    return 1 if has_problems(summary) else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -181,7 +184,7 @@ def build_app(settings: Settings):
         #in_path, #out_path { width: 1fr; }
         #in_list { height: 5; border: round $panel; }
         #codec { width: 36; } #container { width: 40; } #preset { width: 16; }
-        #crf { width: 8; } #resolution { width: 26; } #priority { width: 22; }
+        #crf { width: 8; } #resolution { width: 26; } #depth { width: 22; } #priority { width: 22; }
         #actions { height: auto; margin-bottom: 1; }
         #actions Button { margin-right: 2; }
         #status { height: 1fr; padding: 0 1; border-top: solid $panel; }
@@ -247,7 +250,8 @@ def build_app(settings: Settings):
                     yield Label("Picture", classes="lbl")
                     yield Select([(v, k) for k, v in RESOLUTIONS.items()], value=self.s.resolution,
                                  allow_blank=False, id="resolution")
-                    yield Checkbox("8-bit 4:2:0 output", self.s.eight_bit, id="opt_8bit")
+                    yield Select([(v, k) for k, v in DEPTHS.items()], value=self.s.depth,
+                                 allow_blank=False, id="depth")
                 with Horizontal(classes="row"):
                     yield Label("Options", classes="lbl")
                     yield Checkbox("Copy if already in target format", self.s.copy_if_same_codec, id="opt_same")
@@ -315,7 +319,7 @@ def build_app(settings: Settings):
                 container=str(self.query_one("#container", Select).value),
                 copy_if_same_codec=self.query_one("#opt_same", Checkbox).value,
                 skip_existing=self.query_one("#opt_skip", Checkbox).value,
-                eight_bit=self.query_one("#opt_8bit", Checkbox).value,
+                depth=str(self.query_one("#depth", Select).value),
                 resolution=str(self.query_one("#resolution", Select).value),
                 priority=str(self.query_one("#priority", Select).value),
             )
@@ -337,7 +341,7 @@ def build_app(settings: Settings):
 
         def _apply_kind(self, codec) -> None:
             """Video-only settings are greyed out for audio targets."""
-            for wid in ("#crf", "#container", "#resolution", "#opt_8bit"):
+            for wid in ("#crf", "#container", "#resolution", "#depth"):
                 self.query_one(wid).disabled = codec.is_audio
             self.query_one("#crf_lbl", Label).update("" if codec.is_audio else "CRF")
 
@@ -399,6 +403,8 @@ def build_app(settings: Settings):
                 return
             plan = scan(s.inputs, s.output, s.codec)
             self.log_line(f"Scan: {plan.describe()}.", "ok")
+            for level, msg in plan.issues:
+                self.log_line(f"  {msg}", level)
             for inp in s.inputs:
                 self.log_line(f"  {inp}  ->  {Path(s.output).expanduser().resolve() / inp.name}", "dim")
 
@@ -465,7 +471,7 @@ def build_app(settings: Settings):
             self._set_running(False)
             self.query_one("#current", Label).update("Cancelled" if cancelled else "Finished")
             if summary:
-                level = "error" if summary["failed"] else ("warn" if cancelled else "ok")
+                level = "error" if has_problems(summary) else ("warn" if cancelled else "ok")
                 self.log_line(("Cancelled. " if cancelled else "Done. ") + summary_text(summary), level)
                 self.notify(summary_text(summary), timeout=10)
 
@@ -537,11 +543,16 @@ def build_parser() -> argparse.ArgumentParser:
                     "vorbis q6; flac 'level 5'")
     ap.add_argument("--container", choices=list(CONTAINERS), default="same", help="video only")
     ap.add_argument("--reencode-same", action="store_true", help="re-encode even files already in target codec")
-    ap.add_argument("--overwrite", action="store_true", help="redo outputs that already exist")
+    ap.add_argument("--overwrite", action="store_true", help="redo all outputs, also those that are up to date")
     ap.add_argument("--resolution", choices=list(RESOLUTIONS), default="original",
                     help="video only: maximum resolution (short side), e.g. 1080p. "
                          "Larger videos are downscaled, smaller ones are left as they are")
-    ap.add_argument("--keep-bit-depth", action="store_true", help="don't force 8-bit yuv420p output")
+    depth = ap.add_mutually_exclusive_group()
+    depth.add_argument("--8bit", dest="depth", action="store_const", const="8bit",
+                       help="video only: always write 8-bit 4:2:0, converting HDR to SDR. Default for x264; "
+                            "x265 and av1 keep 10-bit and HDR")
+    depth.add_argument("--keep-bit-depth", dest="depth", action="store_const", const="source",
+                       help="video only: keep the source's pixel format, also for x264")
     ap.add_argument("--priority", choices=list(PRIORITIES), default="low",
                     help="ffmpeg CPU/disk priority: normal, low (default) or idle")
     mode = ap.add_mutually_exclusive_group()
@@ -568,7 +579,7 @@ def main(argv: Optional[List[str]] = None, force: Optional[str] = None) -> int:
         crf=a.crf if a.crf is not None else codec.default_crf,
         preset=a.preset or codec.default_preset, container=a.container,
         copy_if_same_codec=not a.reencode_same, skip_existing=not a.overwrite,
-        eight_bit=not a.keep_bit_depth, priority=a.priority, resolution=a.resolution)
+        depth=a.depth or "auto", priority=a.priority, resolution=a.resolution)
 
     if force:
         mode = force

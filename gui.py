@@ -18,8 +18,8 @@ from typing import Dict, List, Optional
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from core import (CODECS, CONTAINERS, PRIORITIES, RESOLUTIONS, Callbacks, Converter, Job, Settings,
-                  scan, summary_text, tool_problems, validate)
+from core import (CODECS, CONTAINERS, DEPTHS, PRIORITIES, RESOLUTIONS, Callbacks, Converter, Job, Settings,
+                  has_problems, scan, summary_text, tool_problems, validate)
 
 PAD = 4
 LABEL_W = 14
@@ -169,21 +169,22 @@ class TreeConvGui:
         self.container.current(self._container_keys.index(self.s.container))
         self.container.grid(row=0, column=4, padx=(PAD * 2, 0))
 
-        # Picture (video only): [max resolution] [x] 8-bit
+        # Picture (video only): [max resolution] [bit depth]
         f = self._row(cfg, 4, "Picture")
         self._res_keys = list(RESOLUTIONS)
         self.resolution = ttk.Combobox(f, state="readonly", width=20, values=list(RESOLUTIONS.values()))
         self.resolution.current(self._res_keys.index(self.s.resolution))
         self.resolution.grid(row=0, column=0, padx=(0, PAD * 3))
-        self.opt_8bit = tk.BooleanVar(value=self.s.eight_bit)
-        self.chk_8bit = ttk.Checkbutton(f, text="8-bit 4:2:0 output", variable=self.opt_8bit)
-        self.chk_8bit.grid(row=0, column=1)
+        self._depth_keys = list(DEPTHS)
+        self.depth = ttk.Combobox(f, state="readonly", width=16, values=list(DEPTHS.values()))
+        self.depth.current(self._depth_keys.index(self.s.depth))
+        self.depth.grid(row=0, column=1)
 
         # Options: [x] [x] [priority]
         f = self._row(cfg, 5, "Options")
         self.opt_same = tk.BooleanVar(value=self.s.copy_if_same_codec)
         self.opt_skip = tk.BooleanVar(value=self.s.skip_existing)
-        self._checks = [self.chk_8bit]
+        self._checks = []
         for i, (txt, var) in enumerate([("Copy if already in target format", self.opt_same),
                                         ("Skip existing (resume)", self.opt_skip)]):
             cb = ttk.Checkbutton(f, text=txt, variable=var)
@@ -247,7 +248,8 @@ class TreeConvGui:
         self._apply_kind(CODECS[self.s.codec])
         self._config_widgets = [self.in_entry, self.in_browse, self.in_add, self.in_remove,
                                 self.out_entry, self.out_browse, self.codec, self.crf_spin,
-                                self.preset, self.container, self.resolution, self.priority, *self._checks]
+                                self.preset, self.container, self.resolution, self.depth,
+                                self.priority, *self._checks]
 
     def _log_menu(self) -> None:
         m = tk.Menu(self.log, tearoff=0)
@@ -335,7 +337,7 @@ class TreeConvGui:
         off = codec.is_audio
         self.crf_spin.configure(state="disabled" if off else "normal")
         self.container.configure(state="disabled" if off else "readonly")
-        self.chk_8bit.configure(state="disabled" if off else "normal")
+        self.depth.configure(state="disabled" if off else "readonly")
         self.resolution.configure(state="disabled" if off else "readonly")
         self.crf_lbl.configure(text="" if off else "CRF")
 
@@ -355,7 +357,7 @@ class TreeConvGui:
             container=self._container_keys[self.container.current()],
             copy_if_same_codec=self.opt_same.get(),
             skip_existing=self.opt_skip.get(),
-            eight_bit=self.opt_8bit.get(),
+            depth=self._depth_keys[self.depth.current()],
             resolution=self._res_keys[self.resolution.current()],
             priority=self._prio_keys[self.priority.current()],
         )
@@ -390,6 +392,8 @@ class TreeConvGui:
             return
         plan = scan(s.inputs, s.output, s.codec)
         self.log_line(f"Scan: {plan.describe()}.", "ok")
+        for level, msg in plan.issues:
+            self.log_line(f"  {msg}", level)
         for inp in s.inputs:
             self.log_line(f"  {inp}  ->  {Path(s.output).expanduser().resolve() / inp.name}", "dim")
 
@@ -488,11 +492,11 @@ class TreeConvGui:
         if not cancelled:
             self.file_bar["value"] = 100
         if summary:
-            level = "error" if summary["failed"] else ("warn" if cancelled else "ok")
+            level = "error" if has_problems(summary) else ("warn" if cancelled else "ok")
             self.log_line(("Cancelled. " if cancelled else "Done. ") + summary_text(summary), level)
             if not cancelled:
                 self.root.bell()
-                if summary["failed"]:
+                if has_problems(summary):
                     messagebox.showwarning("treeconv", summary_text(summary), parent=self.root)
                 else:
                     messagebox.showinfo("treeconv", summary_text(summary), parent=self.root)
