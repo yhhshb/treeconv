@@ -50,6 +50,7 @@ The same program has three faces:
       treeconv -i ~/Shows -i ~/Films -o ~/out --codec x265 --priority idle
       treeconv -i ~/Films -o ~/Films-1080p --resolution 1080p  # 4K -> 1080p, the rest untouched
       treeconv -i ~/Music -o ~/Music-mp3 -c mp3                # FLAC library -> MP3 (V0)
+      treeconv -i ~/Music -o ~/Music-mp3 -c mp3 --lossless-only  # same, existing AAC/Ogg files copied
 
 `--tui` or `--gui` open a UI pre-filled with the given options. `treeconv --help` lists all options.
 
@@ -102,7 +103,7 @@ press *Publish*. Windows installers need [Inno Setup](https://jrsoftware.org/isi
   as `.mkv` instead so nothing is lost; this is logged.
 - Videos already in the target codec are copied (or only remuxed if you forced a container).
 - Encodes go to a hidden temp file and are renamed when complete, so an interrupted run never
-  leaves half files; re-running with "Skip existing" resumes where it stopped.
+  leaves half files (after a hard kill, the temp file is removed by a later run); re-running with "Skip existing" resumes where it stopped.
 - "Skip existing" only skips what is up to date: a file is redone if its source or the settings that
   affect it (format, CRF, preset, resolution, bit depth) changed. treeconv keeps track of this in
   `.treeconv-state.jsonl` in the output folder; without that file it compares dates, format and length.
@@ -126,6 +127,9 @@ press *Publish*. Windows installers need [Inno Setup](https://jrsoftware.org/isi
   it treeconv warns that colours will look washed out). x265 and AV1 keep 10-bit sources in 10-bit,
   with their HDR. `--8bit` forces 8-bit SDR for those too; `--keep-bit-depth` ("Same as source")
   leaves the pixel format alone.
+- Videos with an odd width or height lose one row or column of pixels, because the encoders need even
+  sizes. Motion JPEG clips from older cameras are converted like any other video.
+- Phone metadata (location, model, capture date) is kept in MP4/MOV as well as MKV.
 - Data streams (e.g. MP4 timecode tracks) are dropped.
 
 ### Audio targets
@@ -144,8 +148,11 @@ press *Publish*. Windows installers need [Inno Setup](https://jrsoftware.org/isi
   such as `cover.jpg` are copied like any other file.
 - Sample rate and channels are adapted only when the format requires it (e.g. 96 kHz → 48 kHz
   and 5.1 → stereo for MP3; Opus is always 48 kHz).
+- **Lossless sources only** (`--lossless-only`, "Audio" row): convert FLAC, ALAC, WAV… and copy lossy
+  files (MP3, AAC, Ogg…) unchanged, so nothing is compressed twice. Without it, treeconv warns when a
+  lossy file goes to FLAC or ALAC, which makes it bigger but not better.
 - Files already in the target format are copied (turn off "Copy if already in target format" to
-  re-encode them). CRF, container and bit depth only apply to video, so they are greyed out.
+  re-encode them). CRF, container, resolution and bit depth only apply to video, so they are greyed out.
 - ffmpeg uses all CPU cores on one file at a time, but runs at **low priority** by default
   (`--priority low`), so other programs get the CPU first and encoding only uses spare capacity.
   `--priority idle` runs it only when the CPU would otherwise be idle (Linux: `SCHED_IDLE` and idle

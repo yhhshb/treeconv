@@ -25,6 +25,7 @@ jobs:
           - { name: macos-arm64, os: macos-15 }
           - { name: macos-x64,   os: macos-15-intel }
     env:
+      TREECONV_REQUIRE_FFMPEG: "1"   # the smoke test must convert something
       # Optional macOS signing + notarization: add these repository secrets to enable it.
       MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}            # base64 of the .p12
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
@@ -58,6 +59,10 @@ jobs:
       - name: Install Inno Setup and ffmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install innosetup ffmpeg -y --no-progress
+
+      - name: Install ffmpeg (macOS, for the smoke test)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
 
       - name: Build
         run: python packaging/build.py build

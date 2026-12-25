@@ -1,11 +1,13 @@
 """Regression tests (standard library only):  python -m unittest discover -s tests -v
 
-Tests that convert something need ffmpeg and are skipped without it.
+Tests that convert something need ffmpeg and are skipped without it, unless
+TREECONV_REQUIRE_FFMPEG is set (as it is on GitHub).
 """
 import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import core  # noqa: E402
 import treeconv  # noqa: E402
 
-HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+HAVE_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe") or os.environ.get("TREECONV_REQUIRE_FFMPEG"))
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -108,7 +110,7 @@ class CheckResult(Base):
             self.assertNotIn("estimate", self.log.text())
 
     def test_audio(self):
-        for n in ("a.flac", "b.wav", "c.ogg", "d.m4a", "e.aac"):
+        for n in ("a.flac", "b.wav", "c.opus", "d.m4a", "e.aac"):
             self.ffmpeg("-f", "lavfi", "-i", "sine=d=8", self.src / n)
         self.assertEqual(self.convert("mp3")["converted"], 5, self.log.text())
         self.assertNotIn("estimate", self.log.text())
@@ -305,6 +307,7 @@ class Platform(Base):
     def test_no_console_window_on_windows(self):
         flags = {"CREATE_NO_WINDOW": 0x08000000, "IDLE_PRIORITY_CLASS": 0x40, "BELOW_NORMAL_PRIORITY_CLASS": 0x4000}
         with mock.patch("core.sys.platform", "win32"), \
+                mock.patch("core._has_console", lambda: False), \
                 mock.patch.multiple("core.subprocess", create=True, **flags):
             for prio in core.PRIORITIES:
                 _, kw = core.priority_wrap(["ffmpeg"], prio)
@@ -313,6 +316,8 @@ class Platform(Base):
                 core._query(["ffprobe"])
             self.assertTrue(run.call_args.kwargs["creationflags"] & 0x08000000)
             self.assertEqual(run.call_args.kwargs["encoding"], "utf-8")
+            with mock.patch("core._has_console", lambda: True):     # share ours, so both close together
+                self.assertEqual(core.priority_wrap(["ffmpeg"], "normal")[1], {})
 
     def test_depth_options(self):
         p = treeconv.build_parser()
@@ -323,6 +328,177 @@ class Platform(Base):
         with redirect_stdout(io.StringIO()) as o, self.assertRaises(SystemExit):
             treeconv.main(["--help"])
         self.assertIn("--8bit", o.getvalue())
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class DifficultInputs(Base):
+    def test_odd_size(self):
+        self.video("odd.mkv", 1, "321x241", "ffv1", ("-pix_fmt", "yuv420p"))
+        self.video("wide.mkv", 1, "321x240", "ffv1", ("-pix_fmt", "yuv444p"))
+        for codec in ("x264", "x265", "av1"):
+            self.assertEqual(self.convert(codec)["converted"], 2, self.log.text())
+            for n in self.names():
+                v = self.stream(n)
+                self.assertEqual((v["width"], v["height"]), (320, 240))
+
+    def test_opus_layouts(self):
+        want = {"5.1(side)": 6, "5.0(side)": 5, "quad(side)": 4, "2.1": 6, "4.0": 5, "7.1(wide)": 8, "5.1": 6,
+                "stereo": 2}
+        for i, layout in enumerate(want):
+            self.ffmpeg("-f", "lavfi", "-i", f"anoisesrc=d=1,aformat=channel_layouts={layout}", self.src / f"{i}.wav")
+        self.assertEqual(self.convert("opus")["converted"], len(want), self.log.text())
+        got = [core.probe(self.out / "in" / f"{i}.opus")["streams"][0]["channels"] for i in range(len(want))]
+        self.assertEqual(got, list(want.values()))
+
+    def test_motion_jpeg(self):
+        self.video("cam.avi", codec="mjpeg", extra=("-c:a", "pcm_s16le"))
+        self.assertEqual(self.convert()["converted"], 1, self.log.text())
+        self.assertEqual(self.stream("cam.mkv")["codec_name"], "h264")
+        self.assertEqual(self.convert()["skipped"], 1)
+
+    def test_covers_are_not_video(self):
+        pic, wav = self.dir / "c.jpg", self.dir / "a.wav"
+        self.ffmpeg("-f", "lavfi", "-i", "testsrc=s=64x64", "-frames:v", "1", pic)
+        self.ffmpeg("-f", "lavfi", "-i", "sine=d=2", wav)
+        self.ffmpeg("-i", wav, "-i", pic, "-map", 0, "-map", 1, "-c:v", "copy", "-disposition:v", "attached_pic",
+                    self.src / "song.flac")
+        self.ffmpeg("-i", wav, "-i", pic, "-map", 0, "-map", 1, "-c:v", "copy", self.src / "unmarked.mka")
+        self.assertEqual(self.convert("mp3")["converted"], 2, self.log.text())
+        for n in ("song.mp3", "unmarked.mp3"):
+            streams = core.probe(self.out / "in" / n)["streams"]
+            self.assertEqual([s["codec_type"] for s in streams], ["audio", "video"], n)
+            self.assertTrue(core._is_cover(streams[1]))
+        self.video("film.mkv", 1)
+        self.ffmpeg("-i", self.src / "film.mkv", "-i", pic, "-map", 0, "-map", 1, "-c", "copy",
+                    self.src / "with_cover.mkv")
+        self.assertEqual(self.convert()["converted"], 2, self.log.text())
+
+    def test_teletext_does_not_block_av1(self):
+        streams = [{"index": 0, "codec_type": "video", "codec_name": "mpeg2video"},
+                   {"index": 1, "codec_type": "subtitle", "codec_name": "dvb_teletext"},
+                   {"index": 2, "codec_type": "audio", "codec_name": "mp2"}]
+        sp = core.plan_streams({"streams": streams}, ".ts", "same", "av1")
+        self.assertEqual((sp.ext, [k for _, k, _ in sp.maps]), (".mkv", ["video", "audio"]))
+        self.assertEqual(len(sp.dropped), 1)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "such names only exist on Linux")
+    def test_name_that_is_not_text(self):
+        self.video("v.mkv", 1)
+        os.rename(self.src / "v.mkv", os.fsencode(self.src) + b"/b\xe9.mkv")
+        for expected in ("1 converted", "1 skipped"):
+            r = subprocess.run([sys.executable, str(ROOT / "treeconv.py"), "-i", str(self.src), "-o", str(self.out)],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn(expected, r.stdout)
+        self.assertEqual(os.listdir(os.fsencode(self.out / "in")), [b"b\xe9.mkv"])
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class PhoneMetadata(Base):
+    TAGS = {"com.apple.quicktime.location.ISO6709": "+48.8500+002.3500/", "com.apple.quicktime.model": "iPhone",
+            "title": "Hi"}
+
+    def test_kept(self):
+        self.video("p.mov", extra=("-movflags", "use_metadata_tags", *(
+            x for k, v in self.TAGS.items() for x in ("-metadata", f"{k}={v}"))))
+        for container, ext in (("same", "mov"), (".mp4", "mp4"), (".mkv", "mkv")):
+            self.assertEqual(self.convert(container=container)["converted"], 1, self.log.text())
+            tags = {k.lower(): v for k, v in core.probe(self.out / "in" / f"p.{ext}")["format"]["tags"].items()}
+            for k, v in self.TAGS.items():
+                self.assertEqual(tags.get(k.lower()), v, (ext, k))
+            if ext == "mp4":
+                self.assertNotEqual(tags["major_brand"], "qt  ")
+
+    def test_ordinary_files_keep_ordinary_tags(self):
+        self.assertFalse(core._needs_custom_tags({"format": {"tags": {"title": "x", "creation_time": "y"}}}))
+
+
+@unittest.skipUnless(HAVE_FFMPEG, "needs ffmpeg")
+class LossySources(Base):
+    def setUp(self):
+        super().setUp()
+        for n in ("a.mp3", "b.mp3", "c.wav", "d.flac"):
+            self.ffmpeg("-f", "lavfi", "-i", "sine=d=2", self.src / n)
+
+    def test_warned_once(self):
+        self.assertEqual(self.convert("alac")["converted"], 4)
+        self.assertEqual(self.log.text().count("is lossy"), 1)
+        self.convert("opus")
+        self.assertNotIn("is lossy", self.log.text())
+
+    def test_lossless_only(self):
+        r = self.convert("aac", lossless_only=True)
+        self.assertEqual((r["converted"], r["copied"]), (2, 2), self.log.text())
+        self.assertEqual(self.names(), ["a.mp3", "b.mp3", "c.m4a", "d.m4a"])
+
+    def test_which_codecs(self):
+        for name, profile, expected in (("pcm_s24le", "", True), ("pcm_mulaw", "", False), ("dts", "DTS", False),
+                                        ("dts", "DTS-HD MA", True), ("dsd_lsbf", "", True), ("vorbis", "", False)):
+            self.assertEqual(core.is_lossless({"codec_name": name, "profile": profile}), expected, name)
+
+
+class Stopping(Base):
+    @unittest.skipUnless(HAVE_FFMPEG and os.name == "posix", "needs ffmpeg and signals")
+    def test_signals(self):
+        self.video("long.mkv", 120, "1280x720")
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129), (signal.SIGINT, 130)):
+            p = subprocess.Popen([sys.executable, str(ROOT / "treeconv.py"), "-i", str(self.src), "-o", str(self.out)],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            end = time.time() + 20
+            while not (self.out / "in" / ".long.treeconv-tmp.mkv").exists() and time.time() < end:
+                time.sleep(0.02)
+            self.assertLess(time.time(), end, "encoding did not start")
+            p.send_signal(sig)
+            self.assertEqual(p.wait(10), code)
+            self.assertEqual(self.names(), [])
+            running = subprocess.run(["ps", "-A", "-o", "args"], capture_output=True, text=True).stdout
+            self.assertNotIn(str(self.src), running)
+
+    def test_leftovers(self):
+        d = self.out / "in"
+        d.mkdir(parents=True)
+        for n in (".old.treeconv-tmp.mkv", ".new.treeconv-tmp.mkv", "my.treeconv-tmp.mkv"):
+            (d / n).write_text("x")
+            if "new" not in n:
+                os.utime(d / n, (1e9, 1e9))
+        self.convert()
+        self.assertEqual(self.names(), [".new.treeconv-tmp.mkv", "my.treeconv-tmp.mkv"])
+
+
+class Eta(unittest.TestCase):
+    def test_kinds_of_work(self):
+        now = [0.0]
+        mb = 1_000_000
+        jobs = [core.Job("video", Path(f"{i}.mkv"), Path("x"), 100 * mb) for i in range(4)] + \
+               [core.Job("other", Path("big.iso"), Path("x"), 4000 * mb)]
+        p = core.Progress(core.Plan(jobs), clock=lambda: now[0])
+        p.start(jobs[0])
+        self.assertIsNone(p.now(0.0)[1])
+        self.assertIsNotNone(p.finish(skipped=True))        # takes no time and says nothing about speed
+        p.start(jobs[1])
+        now[0] += 50
+        frac, eta = p.now(0.5)                              # 1 MB/s: 50 + 200 s, + 40 s of copying
+        self.assertAlmostEqual(eta, 290, delta=1)
+        now[0] += 50
+        self.assertAlmostEqual(p.finish(skipped=False)[1], 240, delta=1)
+        for j in jobs[2:4]:
+            p.start(j)
+            now[0] += 100
+            p.finish(skipped=False)
+        p.start(jobs[4])
+        now[0] += 10
+        frac, eta = p.now(0.5)
+        self.assertAlmostEqual(eta, 10, delta=.1)
+        self.assertLess(frac, 1)
+        frac, eta = p.finish(skipped=False)
+        self.assertAlmostEqual(frac, 1)
+        self.assertAlmostEqual(eta, 0)
+
+    def test_nothing_to_do(self):
+        self.assertEqual(core.Progress(core.Plan()).now(0), (1.0, 0.0))
+
+    def test_text(self):
+        self.assertEqual([core.eta_text(s) for s in (None, 5, 300, 3900)], ["", "ETA under 1 min", "ETA 5 min", "ETA 1h05m"])
 
 
 if __name__ == "__main__":

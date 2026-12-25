@@ -14,12 +14,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 
 def _extend_path() -> None:
@@ -224,6 +225,7 @@ class Settings:
     skip_existing: bool = True       # resume: skip outputs that already exist
     depth: str = "auto"              # video only: key of DEPTHS
     resolution: str = "original"     # video only: key of RESOLUTIONS
+    lossless_only: bool = False      # audio only: copy lossy sources instead of converting them
     priority: str = "low"            # "normal", "low" or "idle" (see PRIORITIES)
 
 
@@ -238,9 +240,21 @@ _FFMPEG_HINT = {
 _TEXT = {"text": True, "encoding": "utf-8", "errors": "replace"}
 
 
+@lru_cache(maxsize=1)
+def _has_console() -> bool:
+    import ctypes
+    try:
+        return ctypes.windll.kernel32.GetConsoleProcessList((ctypes.c_uint32 * 1)(), 1) > 0
+    except Exception:
+        return False
+
+
 def _no_window() -> dict:
-    """Popen kwargs that keep a console window from flashing up on Windows."""
-    return {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    """Popen kwargs that keep a console window from flashing up on Windows. With a console of
+    our own, ffmpeg shares it instead: no new window, and closing it also stops ffmpeg."""
+    if sys.platform != "win32" or _has_console():
+        return {}
+    return {"creationflags": subprocess.CREATE_NO_WINDOW}
 
 
 def _query(cmd: List[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess:
@@ -358,6 +372,28 @@ def is_temp_name(name: str) -> bool:
     return ".treeconv-tmp" in name
 
 
+def remove_leftovers(folders: Sequence[Path], min_age: float = 3600) -> int:
+    """Delete temp files of runs that were killed. Recent ones may belong to another treeconv
+    that is still running (ffmpeg keeps writing to them), so those are left alone."""
+    count = 0
+    for folder in folders:
+        try:
+            with os.scandir(folder) as it:
+                for e in it:
+                    if e.name.startswith(".") and is_temp_name(e.name) and e.is_file(follow_symlinks=False) \
+                            and time.time() - e.stat().st_mtime > min_age:
+                        os.unlink(e.path)
+                        count += 1
+        except OSError:
+            continue
+    return count
+
+
+def printable(text: object) -> str:
+    """File names on Linux can hold bytes that are not valid text; a UI cannot draw those."""
+    return str(text).encode("utf-8", "replace").decode("utf-8")
+
+
 def file_kind(path: Path) -> str:
     ext = path.suffix.lower()
     return "video" if ext in VIDEO_EXTS else "audio" if ext in AUDIO_EXTS else "other"
@@ -418,6 +454,15 @@ def has_problems(s: Dict[str, int]) -> bool:
     return bool(s["failed"] or s["incomplete"])
 
 
+def eta_text(seconds: Optional[float]) -> str:
+    if seconds is None:
+        return ""
+    minutes = int(seconds / 60 + 0.5)
+    if minutes < 1:
+        return "ETA under 1 min"
+    return f"ETA {minutes // 60}h{minutes % 60:02d}m" if minutes >= 60 else f"ETA {minutes} min"
+
+
 def human_size(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if abs(n) < 1024 or unit == "TB":
@@ -435,12 +480,31 @@ def probe(path: Path) -> dict:
                   "-show_streams", "-show_format", str(path)])
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or "ffprobe failed")
-    return json.loads(res.stdout or "{}")
+    info = json.loads(res.stdout or "{}")
+    _tell_covers_from_video(path, info)
+    return info
+
+
+_IMAGE_CODECS = {"mjpeg", "png", "bmp", "gif"}
+
+
+def _tell_covers_from_video(path: Path, info: dict) -> None:
+    """Pictures are not always marked as such, and old cameras record real video as Motion JPEG.
+    An unmarked image stream counts as video if it is the only one and has several frames."""
+    video = [s for s in info.get("streams", []) if s.get("codec_type") == "video"
+             and not s.get("disposition", {}).get("attached_pic")]
+    images = [s for s in video if s.get("codec_name") in _IMAGE_CODECS]
+    if not images or len(images) < len(video):
+        return
+    for s in images:
+        out = _query(["ffprobe", "-v", "error", "-select_streams", str(s["index"]), "-read_intervals", "%+#2",
+                      "-show_entries", "packet=stream_index", "-of", "csv", str(path)]).stdout
+        s["moving"] = out.count("packet") > 1
 
 
 def _is_cover(stream: dict) -> bool:
     return bool(stream.get("disposition", {}).get("attached_pic")) or \
-        stream.get("codec_name") in ("mjpeg", "png", "bmp", "gif")
+        stream.get("codec_name") in _IMAGE_CODECS and not stream.get("moving")
 
 
 def main_video_streams(info: dict) -> List[dict]:
@@ -688,9 +752,10 @@ def plan_streams(info: dict, src_ext: str, container: str, target: str, remux: b
             if ext != wanted:
                 notes.append(f"container switched {wanted} -> {ext} so every stream (incl. subtitles) is kept")
             return StreamPlan(ext, maps, [], notes)
-        if best is None or (has_video and len(unsupported) < len(best[2])):
-            best = (ext, maps, unsupported)
-    ext, maps, unsupported = best  # type: ignore[misc]
+        score = (has_video, -len(unsupported))     # the video matters most
+        if best is None or score > best[0]:
+            best = (score, ext, maps, unsupported)
+    _, ext, maps, unsupported = best  # type: ignore[misc]
     if ext != wanted:
         notes.append(f"container switched {wanted} -> {ext}")
     return StreamPlan(ext, maps, unsupported, notes)
@@ -713,7 +778,7 @@ def priority_wrap(cmd: List[str], priority: str) -> Tuple[List[str], dict]:
     if sys.platform == "win32":
         flag = (subprocess.IDLE_PRIORITY_CLASS if priority == "idle"
                 else subprocess.BELOW_NORMAL_PRIORITY_CLASS)
-        return cmd, {"creationflags": flag | subprocess.CREATE_NO_WINDOW}
+        return cmd, {"creationflags": flag | _no_window().get("creationflags", 0)}
     prefix: List[str] = []
     if sys.platform.startswith("linux"):
         if priority == "idle" and shutil.which("chrt"):
@@ -723,6 +788,14 @@ def priority_wrap(cmd: List[str], priority: str) -> Tuple[List[str], dict]:
     if shutil.which("nice"):
         prefix += ["nice", "-n", "19" if priority == "idle" else "10"]
     return prefix + cmd, {}
+
+
+def _needs_custom_tags(info: dict) -> bool:
+    """Phones store location, model etc. under names that MP4/MOV files only keep on request.
+    Not done for every file: common tags such as the title are then stored in a way that
+    fewer players read."""
+    tags = {k.lower() for k in info.get("format", {}).get("tags", {})}
+    return any(k.startswith("com.") or k in ("make", "model") for k in tags)
 
 
 def build_ffmpeg_cmd(src: Path, tmp: Path, info: dict, sp: StreamPlan, s: Settings) -> List[str]:
@@ -741,6 +814,8 @@ def build_ffmpeg_cmd(src: Path, tmp: Path, info: dict, sp: StreamPlan, s: Settin
             if pic.limit:   # shrink the short side to the limit; -2 keeps aspect, even size
                 filters.append(f"scale=w='if(gte(iw,ih),-2,min(iw,{pic.limit}))'"
                                f":h='if(gte(iw,ih),min(ih,{pic.limit}),-2)':flags=lanczos")
+            elif int(streams[idx].get("width") or 0) % 2 or int(streams[idx].get("height") or 0) % 2:
+                filters.append("crop=trunc(iw/2)*2:trunc(ih/2)*2")   # encoders need even sizes
             if pic.tonemap:
                 filters.append(_tonemap_filter(streams[idx]))
                 cmd += [f"-color_primaries:{o}", "bt709", f"-color_trc:{o}", "bt709",
@@ -756,13 +831,45 @@ def build_ffmpeg_cmd(src: Path, tmp: Path, info: dict, sp: StreamPlan, s: Settin
         else:
             cmd += [f"-c:{o}", action]
     if sp.ext in _MP4_FAMILY:
-        cmd += ["-movflags", "+faststart"]
+        if _needs_custom_tags(info):
+            # these three describe the source file itself and would be stored as if they were tags
+            cmd += ["-movflags", "+faststart+use_metadata_tags", "-metadata", "major_brand=",
+                    "-metadata", "minor_version=", "-metadata", "compatible_brands="]
+        else:
+            cmd += ["-movflags", "+faststart"]
     cmd += ["-max_muxing_queue_size", "9999", str(tmp)]
     return cmd
 
 
 # Containers that can carry cover art (as an attached picture) for audio.
 _COVER_OK = {".mp3", ".m4a", ".flac"}
+
+
+_LOSSLESS = {"flac", "alac", "ape", "wavpack", "tta", "tak", "truehd", "mlp", "wmalossless", "shorten", "als",
+             "mp4als", "dst", "ralf"}
+
+
+def is_lossless(stream: dict) -> bool:
+    name = stream.get("codec_name") or ""
+    if name.startswith("pcm_"):
+        return name not in ("pcm_alaw", "pcm_mulaw", "pcm_vidc")
+    return name in _LOSSLESS or name.startswith("dsd_") or \
+        name == "dts" and "HD MA" in (stream.get("profile") or "")
+
+
+# Opus knows eight speaker layouts. Others go to the nearest one with room for every channel;
+# ffmpeg's own choice can drop some.
+_OPUS_LAYOUTS = {"mono", "stereo", "3.0", "quad", "5.0", "5.1", "6.1", "7.1"}
+_TO_OPUS = {"5.1(side)": "5.1", "5.0(side)": "5.0", "quad(side)": "quad", "3.0(back)": "quad", "4.0": "5.0",
+            "2.1": "5.1", "3.1": "5.1", "4.1": "5.1", "downmix": "stereo"}
+
+
+def opus_layout(stream: dict) -> str:
+    """The layout to convert to, or "" if none is needed."""
+    layout = stream.get("channel_layout") or ""
+    if not layout or layout in _OPUS_LAYOUTS:
+        return ""
+    return _TO_OPUS.get(layout, "7.1")
 
 
 def build_audio_cmd(src: Path, tmp: Path, info: dict, s: Settings) -> List[str]:
@@ -779,6 +886,8 @@ def build_audio_cmd(src: Path, tmp: Path, info: dict, s: Settings) -> List[str]:
     has_format_tags = bool(info.get("format", {}).get("tags"))
     cmd += ["-map_metadata", "0" if has_format_tags else f"0:s:{audio['index']}", "-map_chapters", "-1"]
     cmd += ["-c:a", codec.encoder, *codec.preset_args.get(s.preset, codec.preset_args[codec.default_preset])]
+    if codec.key == "opus" and opus_layout(audio):
+        cmd += ["-af", f"aformat=channel_layouts={opus_layout(audio)}"]
     if codec.ext == ".mp3":
         cmd += ["-id3v2_version", "3"]     # ID3v2.3: read by every player, incl. Windows Explorer
     if codec.ext == ".m4a":
@@ -797,8 +906,60 @@ class Callbacks:
     def log(self, msg: str, level: str = "info") -> None: ...
     def file_start(self, index: int, total: int, job: Job) -> None: ...
     def file_progress(self, fraction: float, speed: str) -> None: ...
-    def overall(self, fraction: float) -> None: ...
+    def overall(self, fraction: float, eta: Optional[float]) -> None: ...   # eta: seconds or None
     def finished(self, summary: Dict[str, int], cancelled: bool) -> None: ...
+
+
+class Progress:
+    """Overall progress and time left.
+
+    Converting a byte takes far longer than copying one, and skipped files take no time, so
+    each kind of work has its own measured speed. Files still to come that may turn out to be
+    skipped are assumed to need the work."""
+
+    COPY_WEIGHT = 0.03          # share of the bar for a copied byte, compared to a converted one
+    COPY_SPEED = 100e6          # bytes/s, until measured
+
+    def __init__(self, plan: Plan, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
+        self.target = plan.target_kind
+        self.left = {True: sum(j.size for j in plan.to_convert), False: sum(j.size for j in plan.to_copy)}
+        self.total = self._weigh(self.left)
+        self.bytes = {True: 0.0, False: 0.0}     # worked on, by kind (True = to convert)
+        self.secs = {True: 0.0, False: 0.0}
+        self.start(None)
+
+    def _weigh(self, n: Dict[bool, float]) -> float:
+        return n[True] + n[False] * self.COPY_WEIGHT
+
+    def start(self, job: Optional[Job]) -> None:
+        self.job, self.since = job, self.clock()
+
+    def now(self, fraction: float) -> Tuple[float, Optional[float]]:
+        """(overall fraction, seconds left) with the current file at `fraction`."""
+        left, done, secs = dict(self.left), dict(self.bytes), dict(self.secs)
+        if self.job:
+            kind = self.job.kind == self.target
+            left[kind] -= fraction * self.job.size
+            done[kind] += fraction * self.job.size
+            secs[kind] += self.clock() - self.since
+        overall = 1 - self._weigh(left) / self.total if self.total else 1.0
+        eta = left[False] * (secs[False] / done[False] if secs[False] > 1 and done[False] else 1 / self.COPY_SPEED)
+        if left[True] > 0:
+            if secs[True] < 3 or not done[True]:
+                return overall, None            # too early to tell
+            eta += left[True] * secs[True] / done[True]
+        return overall, eta
+
+    def finish(self, skipped: bool) -> Tuple[float, Optional[float]]:
+        assert self.job
+        kind = self.job.kind == self.target
+        self.left[kind] -= self.job.size
+        if not skipped:
+            self.bytes[kind] += self.job.size
+            self.secs[kind] += self.clock() - self.since
+        self.start(None)
+        return self.now(0)
 
 
 class Converter:
@@ -839,19 +1000,23 @@ class Converter:
         for d in self.plan.dirs:
             d.mkdir(parents=True, exist_ok=True)
         self.history = History(Path(self.s.output).expanduser().resolve())
-        total_bytes = max(1, self.plan.total_bytes)
-        done_bytes = 0
+        stale = remove_leftovers(self.plan.dirs)
+        if stale:
+            self.cb.log(f"removed {stale} unfinished file(s) of an earlier run")
+        self._lossy_warned = False
+        progress = Progress(self.plan)
         jobs = self.plan.jobs
         for i, job in enumerate(jobs, 1):
             if self.cancelled:
                 break
             self.cb.file_start(i, len(jobs), job)
-            base = done_bytes
+            progress.start(job)
 
-            def on_progress(frac: float, speed: str = "", _base=base, _size=job.size) -> None:
+            def on_progress(frac: float, speed: str = "") -> None:
                 self.cb.file_progress(frac, speed)
-                self.cb.overall((_base + frac * _size) / total_bytes)
+                self.cb.overall(*progress.now(frac))
 
+            status = "failed"
             try:
                 if job.kind != self.plan.target_kind:
                     status = self._do_copy(job)
@@ -865,9 +1030,10 @@ class Converter:
                     break
                 summary["failed"] += 1
                 self.cb.log(f"FAILED {job.src}: {exc}", "error")
-            done_bytes += job.size
+            if self.cancelled:
+                break
             self.cb.file_progress(1.0, "")
-            self.cb.overall(done_bytes / total_bytes)
+            self.cb.overall(*progress.finish(skipped=status == "skipped"))
         self.cb.finished(summary, self.cancelled)
         return summary
 
@@ -1061,6 +1227,15 @@ class Converter:
         if self.s.copy_if_same_codec and audio[0].get("codec_name") == codec.codec_name:
             self.cb.log(f"already {codec.codec_name}: {job.src.name}", "dim")
             return self._do_copy(job, "already")
+        if not is_lossless(audio[0]):
+            if self.s.lossless_only:
+                self.cb.log(f"lossy ({audio[0].get('codec_name')}), copied unchanged: {job.src.name}", "dim")
+                return self._do_copy(job)
+            if codec.codec_name in _LOSSLESS and not self._lossy_warned:
+                self._lossy_warned = True
+                self.cb.log(f"{job.src.name} is lossy ({audio[0].get('codec_name')}): as {codec.key.upper()} it gets "
+                            "bigger but not better. Use \"Lossless sources only\" (--lossless-only) to copy such "
+                            "files instead. Shown once per run", "warn")
         if len(audio) > 1:
             self.cb.log(f"{job.src.name}: {len(audio)} audio streams, converting the first", "warn")
 

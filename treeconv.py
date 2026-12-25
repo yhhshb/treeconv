@@ -15,6 +15,7 @@ How it starts:
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ if sys.version_info < (3, 10):
     sys.exit(f"treeconv needs Python 3.10 or newer (this is {sys.version.split()[0]}).")
 
 from core import (CODECS, CONTAINERS, DEPTHS, PRIORITIES, RESOLUTIONS, __version__, Callbacks, Converter, Job, Plan,
-                  Settings, has_problems, scan, summary_text, tool_problems, validate)
+                  Settings, eta_text, has_problems, printable, scan, summary_text, tool_problems, validate)
 
 
 # --------------------------------------------------------------------------- #
@@ -35,6 +36,7 @@ class _PrintCallbacks(Callbacks):
     def __init__(self) -> None:
         self._last = 0.0
         self._name = ""
+        self._total = ""
 
     def log(self, msg: str, level: str = "info") -> None:
         if level == "dim":
@@ -48,15 +50,31 @@ class _PrintCallbacks(Callbacks):
         now = time.monotonic()
         if now - self._last > 0.5 or fraction >= 1:
             self._last = now
-            sys.stdout.write(f"\r\033[K{self._name}  {fraction * 100:5.1f}%  {speed}")
+            sys.stdout.write(f"\r\033[K{self._name}  {fraction * 100:5.1f}%  {speed}{self._total}")
             sys.stdout.flush()
+
+    def overall(self, fraction: float, eta: Optional[float]) -> None:
+        self._total = f"  (total {fraction * 100:.0f}%{', ' + eta_text(eta) if eta is not None else ''})"
 
     def finished(self, summary: Dict[str, int], cancelled: bool) -> None:
         sys.stdout.write("\r\033[K")
         print(("Cancelled. " if cancelled else "Done. ") + summary_text(summary))
 
 
+def stop_signals() -> List[int]:
+    """Signals that ask the program to stop, except those it was told to ignore (nohup)."""
+    names = ("SIGTERM", "SIGHUP", "SIGBREAK")
+    return [getattr(signal, n) for n in names
+            if hasattr(signal, n) and signal.getsignal(getattr(signal, n)) != signal.SIG_IGN]
+
+
+def _stop(signum, _frame) -> None:
+    sys.exit(128 + signum)      # unwinds through the converter, which stops ffmpeg and cleans up
+
+
 def run_headless(settings: Settings) -> int:
+    for sig in stop_signals():
+        signal.signal(sig, _stop)
     for stream in (sys.stdout, sys.stderr):   # never crash on a file name the console cannot show
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
@@ -167,8 +185,8 @@ def build_app(settings: Settings):
         def file_progress(self, fraction: float, speed: str) -> None:
             self.app.call_from_thread(self.app.set_file_progress, fraction, speed)
 
-        def overall(self, fraction: float) -> None:
-            self.app.call_from_thread(self.app.set_overall, fraction)
+        def overall(self, fraction: float, eta: Optional[float]) -> None:
+            self.app.call_from_thread(self.app.set_overall, fraction, eta)
 
         def finished(self, summary: Dict[str, int], cancelled: bool) -> None:
             self.app.call_from_thread(self.app.on_finished, summary, cancelled)
@@ -213,7 +231,6 @@ def build_app(settings: Settings):
             self.inputs: List[Path] = [Path(p).expanduser().resolve() for p in settings.inputs]
             self.converter: Optional[Converter] = None
             self.plan: Optional[Plan] = None
-            self.started_at = 0.0
             self._current = ""
 
         # ---- layout -------------------------------------------------------- #
@@ -228,7 +245,7 @@ def build_app(settings: Settings):
                     yield Button("Add", id="in_add", variant="success")
                 with Horizontal(classes="row"):
                     yield Label("Inputs", classes="lbl")
-                    yield ListView(*[ListItem(Label(str(p))) for p in self.inputs], id="in_list")
+                    yield ListView(*[ListItem(Label(printable(p), markup=False)) for p in self.inputs], id="in_list")
                     yield Button("Remove", id="in_remove", variant="error")
                 with Horizontal(classes="row"):
                     yield Label("Output folder", classes="lbl")
@@ -253,6 +270,9 @@ def build_app(settings: Settings):
                     yield Select([(v, k) for k, v in DEPTHS.items()], value=self.s.depth,
                                  allow_blank=False, id="depth")
                 with Horizontal(classes="row"):
+                    yield Label("Audio", classes="lbl")
+                    yield Checkbox("Lossless sources only (copy lossy files)", self.s.lossless_only, id="opt_lossless")
+                with Horizontal(classes="row"):
                     yield Label("Options", classes="lbl")
                     yield Checkbox("Copy if already in target format", self.s.copy_if_same_codec, id="opt_same")
                     yield Checkbox("Skip existing (resume)", self.s.skip_existing, id="opt_skip")
@@ -273,11 +293,17 @@ def build_app(settings: Settings):
         def on_mount(self) -> None:
             self.query_one("#crf_lbl", Label).styles.width = 5
             self._apply_kind(CODECS[self.s.codec])
+            if sys.platform != "win32":      # e.g. the terminal window was closed
+                import asyncio
+                for sig in stop_signals():
+                    asyncio.get_running_loop().add_signal_handler(
+                        sig, lambda: self.run_worker(self.action_quit(), group="quit", exclusive=True))
             self.log_line("Add input folders, choose an output folder, then press [b]Start[/b] (Ctrl+S).")
 
         # ---- helpers ------------------------------------------------------- #
         def log_line(self, msg: str, level: str = "info") -> None:
             from rich.markup import escape
+            msg = printable(msg)
             style = {"error": "bold red", "warn": "yellow", "dim": "dim", "ok": "green"}.get(level)
             text = msg if level == "info" and "[b]" in msg else escape(msg)
             self.query_one("#log", RichLog).write(f"[{style}]{text}[/]" if style else text)
@@ -286,7 +312,7 @@ def build_app(settings: Settings):
             lv = self.query_one("#in_list", ListView)
             lv.clear()
             for p in self.inputs:
-                lv.append(ListItem(Label(str(p))))
+                lv.append(ListItem(Label(printable(p), markup=False)))
 
         def _add_input(self, raw: str) -> None:
             raw = raw.strip()
@@ -321,6 +347,7 @@ def build_app(settings: Settings):
                 skip_existing=self.query_one("#opt_skip", Checkbox).value,
                 depth=str(self.query_one("#depth", Select).value),
                 resolution=str(self.query_one("#resolution", Select).value),
+                lossless_only=self.query_one("#opt_lossless", Checkbox).value,
                 priority=str(self.query_one("#priority", Select).value),
             )
 
@@ -340,9 +367,10 @@ def build_app(settings: Settings):
                 self._apply_kind(CODECS[str(self.query_one("#codec", Select).value)])
 
         def _apply_kind(self, codec) -> None:
-            """Video-only settings are greyed out for audio targets."""
+            """Video-only settings are greyed out for audio targets, and the reverse."""
             for wid in ("#crf", "#container", "#resolution", "#depth"):
                 self.query_one(wid).disabled = codec.is_audio
+            self.query_one("#opt_lossless").disabled = not codec.is_audio
             self.query_one("#crf_lbl", Label).update("" if codec.is_audio else "CRF")
 
         # ---- events -------------------------------------------------------- #
@@ -422,7 +450,6 @@ def build_app(settings: Settings):
                 return
             self.log_line(f"Starting: {plan.describe()} -> {s.output}", "ok")
             self.converter = Converter(s, plan, TuiCallbacks(self))
-            self.started_at = time.monotonic()
             self._set_running(True)
             self._worker(self.converter)
 
@@ -441,14 +468,19 @@ def build_app(settings: Settings):
                 self.converter.cancel()
 
         async def action_quit(self) -> None:
+            import asyncio
             if self.converter:
                 self.converter.cancel()
+                for _ in range(100):        # let the worker stop ffmpeg and remove its temp file
+                    if not self.converter:
+                        break
+                    await asyncio.sleep(0.1)
             self.exit()
 
         # ---- progress callbacks (main thread) ------------------------------ #
         def set_current(self, index: int, total: int, job: Job) -> None:
             from rich.markup import escape
-            self._current = escape(f"[{index}/{total}] {job.src}")
+            self._current = escape(printable(f"[{index}/{total}] {job.src}"))
             self.query_one("#current", Label).update(self._current)
             self.query_one("#file_bar", ProgressBar).update(progress=0)
 
@@ -457,14 +489,10 @@ def build_app(settings: Settings):
             if speed:
                 self.query_one("#current", Label).update(f"{self._current}  [dim]speed {speed}[/]")
 
-        def set_overall(self, fraction: float) -> None:
+        def set_overall(self, fraction: float, eta: Optional[float]) -> None:
             self.query_one("#all_bar", ProgressBar).update(progress=fraction * 100)
-            elapsed = time.monotonic() - self.started_at
-            eta = ""
-            if fraction > 0.01:
-                rem = elapsed / fraction - elapsed
-                eta = f" - ETA {int(rem // 3600)}h{int(rem % 3600 // 60):02d}m"
-            self.query_one("#overall_lbl", Label).update(f"Overall {fraction * 100:.1f}%{eta}")
+            left = f" - {eta_text(eta)}" if eta is not None else ""
+            self.query_one("#overall_lbl", Label).update(f"Overall {fraction * 100:.1f}%{left}")
 
         def on_finished(self, summary: Optional[Dict[str, int]], cancelled: bool) -> None:
             self.converter = None
@@ -541,6 +569,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--preset", help="video: encoder preset (default medium / 6 for AV1). "
                     "Audio: quality, e.g. mp3 V0 (default) or 320k; aac/opus bitrate like 256k; "
                     "vorbis q6; flac 'level 5'")
+    ap.add_argument("--lossless-only", action="store_true",
+                    help="audio only: convert lossless sources (FLAC, ALAC, WAV...) and copy lossy ones unchanged")
     ap.add_argument("--container", choices=list(CONTAINERS), default="same", help="video only")
     ap.add_argument("--reencode-same", action="store_true", help="re-encode even files already in target codec")
     ap.add_argument("--overwrite", action="store_true", help="redo all outputs, also those that are up to date")
@@ -579,7 +609,7 @@ def main(argv: Optional[List[str]] = None, force: Optional[str] = None) -> int:
         crf=a.crf if a.crf is not None else codec.default_crf,
         preset=a.preset or codec.default_preset, container=a.container,
         copy_if_same_codec=not a.reencode_same, skip_existing=not a.overwrite,
-        depth=a.depth or "auto", priority=a.priority, resolution=a.resolution)
+        depth=a.depth or "auto", lossless_only=a.lossless_only, priority=a.priority, resolution=a.resolution)
 
     if force:
         mode = force

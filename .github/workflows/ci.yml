@@ -20,6 +20,8 @@ jobs:
         include:
           - { os: windows-latest, python: "3.13" }
           - { os: macos-latest,   python: "3.13" }
+    env:
+      TREECONV_REQUIRE_FFMPEG: "1"   # fail instead of skipping the tests that convert something
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -34,6 +36,9 @@ jobs:
       - name: Install ffmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
       - name: Tests
         run: python -m unittest discover -s tests -v
       - name: Smoke test (command-line mode from source)

@@ -178,6 +178,8 @@ def smoke(source: bool = False) -> None:
     assert out.stdout.strip() == f"treeconv {VERSION}", out.stdout
     print("   " + out.stdout.strip())
     if not shutil.which("ffmpeg"):
+        if os.environ.get("TREECONV_REQUIRE_FFMPEG"):     # set on GitHub: never skip silently there
+            sys.exit("ffmpeg not on PATH, but TREECONV_REQUIRE_FFMPEG is set")
         log("ffmpeg not on PATH: skipping the conversion test")
         return
     with tempfile.TemporaryDirectory() as tmp:
@@ -191,6 +193,10 @@ def smoke(source: bool = False) -> None:
         run([*exe, "-i", t / "in" / "Show", "-o", t / "out", "--preset", "ultrafast"])
         for rel in ("Show/S1/ep1.mkv", "Show/S1/ep1.srt", "Show/Empty"):
             assert (t / "out" / rel).exists(), f"missing output: {rel}"
+        (t / "in" / "Music").mkdir()
+        run(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=d=2", t / "in" / "Music" / "いろは.flac"])
+        run([*exe, "-i", t / "in" / "Music", "-o", t / "out", "-c", "mp3"])
+        assert (t / "out" / "Music" / "いろは.mp3").exists(), "missing output: Music/いろは.mp3"
     log("Smoke test passed")
 
 

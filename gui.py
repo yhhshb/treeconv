@@ -9,9 +9,9 @@ Same layout, settings and shortcuts as the terminal UI:
 from __future__ import annotations
 
 import queue
+import signal
 import sys
 import threading
-import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -19,7 +19,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from core import (CODECS, CONTAINERS, DEPTHS, PRIORITIES, RESOLUTIONS, Callbacks, Converter, Job, Settings,
-                  has_problems, scan, summary_text, tool_problems, validate)
+                  eta_text, has_problems, printable, scan, summary_text, tool_problems, validate)
 
 PAD = 4
 LABEL_W = 14
@@ -40,8 +40,8 @@ class _QueueCallbacks(Callbacks):
     def file_progress(self, fraction: float, speed: str) -> None:
         self.q.put(("file", fraction, speed))
 
-    def overall(self, fraction: float) -> None:
-        self.q.put(("overall", fraction))
+    def overall(self, fraction: float, eta: Optional[float]) -> None:
+        self.q.put(("overall", fraction, eta))
 
     def finished(self, summary: Dict[str, int], cancelled: bool) -> None:
         self.q.put(("done", summary, cancelled))
@@ -55,13 +55,12 @@ class TreeConvGui:
         self.converter: Optional[Converter] = None
         self.thread: Optional[threading.Thread] = None
         self.q: "queue.Queue[tuple]" = queue.Queue()
-        self.started_at = 0.0
         self._current = ""
         self._closing = False
 
         root.title("treeconv")
         self._set_icon()
-        root.minsize(900, 560)
+        root.minsize(900, 590)
         root.geometry("1060x720")
         self._style()
         self._build()
@@ -180,11 +179,18 @@ class TreeConvGui:
         self.depth.current(self._depth_keys.index(self.s.depth))
         self.depth.grid(row=0, column=1)
 
+        # Audio (audio targets only): [x] lossless sources only
+        f = self._row(cfg, 5, "Audio")
+        self.opt_lossless = tk.BooleanVar(value=self.s.lossless_only)
+        self.chk_lossless = ttk.Checkbutton(f, text="Lossless sources only (copy lossy files)",
+                                            variable=self.opt_lossless)
+        self.chk_lossless.grid(row=0, column=0)
+
         # Options: [x] [x] [priority]
-        f = self._row(cfg, 5, "Options")
+        f = self._row(cfg, 6, "Options")
         self.opt_same = tk.BooleanVar(value=self.s.copy_if_same_codec)
         self.opt_skip = tk.BooleanVar(value=self.s.skip_existing)
-        self._checks = []
+        self._checks = [self.chk_lossless]
         for i, (txt, var) in enumerate([("Copy if already in target format", self.opt_same),
                                         ("Skip existing (resume)", self.opt_skip)]):
             cb = ttk.Checkbutton(f, text=txt, variable=var)
@@ -272,7 +278,7 @@ class TreeConvGui:
     def log_line(self, msg: str, level: str = "info") -> None:
         at_end = self.log.yview()[1] >= 0.999
         self.log.configure(state="normal")
-        self.log.insert("end", msg + "\n", () if level == "info" else (level,))
+        self.log.insert("end", printable(msg) + "\n", () if level == "info" else (level,))
         self.log.configure(state="disabled")
         if at_end:
             self.log.see("end")
@@ -285,7 +291,7 @@ class TreeConvGui:
     def _refresh_inputs(self) -> None:
         self.in_list.delete(0, "end")
         for p in self.inputs:
-            self.in_list.insert("end", str(p))
+            self.in_list.insert("end", printable(p))
 
     def _add_input(self, raw: str) -> None:
         raw = raw.strip()
@@ -333,12 +339,13 @@ class TreeConvGui:
         self._apply_kind(codec)
 
     def _apply_kind(self, codec) -> None:
-        """Video-only settings are greyed out for audio targets."""
+        """Video-only settings are greyed out for audio targets, and the reverse."""
         off = codec.is_audio
         self.crf_spin.configure(state="disabled" if off else "normal")
         self.container.configure(state="disabled" if off else "readonly")
         self.depth.configure(state="disabled" if off else "readonly")
         self.resolution.configure(state="disabled" if off else "readonly")
+        self.chk_lossless.configure(state="normal" if off else "disabled")
         self.crf_lbl.configure(text="" if off else "CRF")
 
     def _collect(self) -> Optional[Settings]:
@@ -359,6 +366,7 @@ class TreeConvGui:
             skip_existing=self.opt_skip.get(),
             depth=self._depth_keys[self.depth.current()],
             resolution=self._res_keys[self.resolution.current()],
+            lossless_only=self.opt_lossless.get(),
             priority=self._prio_keys[self.priority.current()],
         )
 
@@ -410,7 +418,6 @@ class TreeConvGui:
             return
         self.log_line(f"Starting: {plan.describe()} -> {s.output}", "ok")
         self.converter = Converter(s, plan, _QueueCallbacks(self.q))
-        self.started_at = time.monotonic()
         self.file_bar["value"] = 0
         self.all_bar["value"] = 0
         self._set_running(True)
@@ -434,12 +441,19 @@ class TreeConvGui:
             if not messagebox.askyesno("treeconv", "A conversion is running. Cancel it and quit?",
                                        parent=self.root):
                 return
+        self.stop()
+
+    def stop(self) -> None:
+        """Close without asking; a running conversion is cancelled first."""
+        if self._closing:
+            return
+        if self.converter:
             self._closing = True
             self.converter.cancel()
             self.current.configure(text="Stopping…")
             self._wait_then_close()
-            return
-        self.root.destroy()
+        else:
+            self.root.destroy()
 
     def _wait_then_close(self) -> None:
         # let the worker remove its temp file before the process exits
@@ -463,7 +477,7 @@ class TreeConvGui:
         self.log_line(msg, level)
 
     def _on_start(self, index: int, total: int, job: Job) -> None:
-        self._current = f"[{index}/{total}] {job.src}"
+        self._current = printable(f"[{index}/{total}] {job.src}")
         self.current.configure(text=self._current)
         self.file_bar["value"] = 0
 
@@ -472,14 +486,10 @@ class TreeConvGui:
         if speed:
             self.current.configure(text=f"{self._current}   speed {speed}")
 
-    def _on_overall(self, fraction: float) -> None:
+    def _on_overall(self, fraction: float, eta: Optional[float]) -> None:
         self.all_bar["value"] = fraction * 100
-        elapsed = time.monotonic() - self.started_at
-        eta = ""
-        if fraction > 0.01:
-            rem = elapsed / fraction - elapsed
-            eta = f" - ETA {int(rem // 3600)}h{int(rem % 3600 // 60):02d}m"
-        self.overall_lbl.configure(text=f"Overall {fraction * 100:.1f}%{eta}")
+        left = f" - {eta_text(eta)}" if eta is not None else ""
+        self.overall_lbl.configure(text=f"Overall {fraction * 100:.1f}%{left}")
         self.root.title(f"{fraction * 100:.0f}% - treeconv")
 
     def _on_done(self, summary: Optional[Dict[str, int]], cancelled: bool) -> None:
@@ -514,7 +524,10 @@ def _hidpi() -> None:
 def run_gui(settings: Settings) -> int:
     _hidpi()
     root = tk.Tk(className="treeconv")  # WM_CLASS, matches the Linux .desktop entry
-    TreeConvGui(root, settings)
+    app = TreeConvGui(root, settings)
+    from treeconv import stop_signals
+    for sig in stop_signals():      # noticed within 0.1 s, when the queue is drained
+        signal.signal(sig, lambda *_: root.after_idle(app.stop))
     root.mainloop()
     return 0
 
